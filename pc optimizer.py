@@ -30,6 +30,7 @@ from modules import (
     gpu_optimizer,
     ip_rotator,
     mac_changer,
+    public_ip_changer,
 )
 from modules.state_tracker import (
     mark_applied, is_applied, get_category_state, check_windows_optimizations,
@@ -3064,6 +3065,7 @@ MODULES = [
     ("GPU Optimizer", gpu_optimizer),
     ("Rotating IP", ip_rotator),
     ("MAC Address Changer", mac_changer),
+    ("Public IP Changer", public_ip_changer),
 ]
 
 
@@ -3298,6 +3300,7 @@ def show_menu():
         "Discord Optimizer": "Cache, priority, overlay, gaming mode",
         "Rotating IP": "Change local IP on every restart",
         "MAC Address Changer": "Spoof MAC address (like Technitium)",
+        "Public IP Changer": "Change public IP (browsers/games) via WARP",
     }
 
     # Game optimizer background indicator

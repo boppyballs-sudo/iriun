@@ -1,1 +1,1 @@
-Winmgmt
+wlansvc
