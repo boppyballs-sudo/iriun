@@ -1,0 +1,87 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20260722144642
+Username: DESKTOP-AMCGENN\bop
+RunAs User: DESKTOP-AMCGENN\bop
+Configuration Name: 
+Machine: DESKTOP-AMCGENN (Microsoft Windows NT 10.0.26200.0)
+Host Application: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+Process ID: 6756
+PSVersion: 5.1.26100.8875
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.8875
+BuildVersion: 10.0.26100.8875
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+Transcript started, output file is C:\Users\chris\Desktop\tools\logitech_cleanup_log.txt
+========================================
+  Logitech Complete Cleanup Script
+  07/22/2026 14:46:42
+========================================
+
+[1/6] Stopping and removing Logitech services...
+  Stopping service: LGHUBUpdaterService
+  Deleted service: LGHUBUpdaterService
+  Stopping service: logi_joy_bus_enum
+  Deleted service: logi_joy_bus_enum
+  Stopping service: logi_joy_vir_hid
+  Deleted service: logi_joy_vir_hid
+
+[2/6] Killing Logitech processes...
+  Done.
+
+[3/6] Attempting G HUB uninstall...
+  Running uninstaller: C:\Program Files\LGHUB\lghub_software_manager.exe
+  Uninstaller completed.
+
+[4/6] Removing Logitech drivers...
+  Removing driver: oem29.inf
+Microsoft PnP Utility
+
+Failed to delete driver package: The Plug and Play service is not available on the remote machine.
+  Removing driver: oem62.inf
+Microsoft PnP Utility
+
+Failed to delete driver package: The Plug and Play service is not available on the remote machine.
+  Removing driver: oem3.inf
+Microsoft PnP Utility
+
+Failed to delete driver package: The Plug and Play service is not available on the remote machine.
+  Removing driver: oem115.inf
+Microsoft PnP Utility
+
+Failed to delete driver package: The Plug and Play service is not available on the remote machine.
+
+[5/6] Removing Logitech registry keys...
+  Removed: HKLM:\SOFTWARE\Logitech
+  Removed: HKCU:\SOFTWARE\Logitech
+  Removed startup entry: LGHUB
+
+[6/6] Removing Logitech files and folders...
+  Removing: C:\Program Files\Logitech
+    Removed.
+  Cleaning driver store...
+  Removing driver store: logi_joy_bus_enum.inf_amd64_6be489e971884a83
+  Removing driver store: logi_joy_hid.inf_amd64_2bec9aa4ac3e4e07
+  Removing driver store: logi_joy_vir_hid.inf_amd64_2a969ae23b22f16c
+  Removing driver store: logi_lamparray_usb.inf_amd64_dc165490f32791ad
+  Removing INF: oem115.inf
+  Removing INF: oem29.inf
+  Removing INF: oem3.inf
+  Removing INF: oem62.inf
+
+========================================
+  Cleanup Complete!
+========================================
+
+Please REBOOT your computer for all changes to take effect.
+After reboot, plug in your G923 and Windows should install the correct driver.
+
+Log saved to: C:\Users\chris\Desktop\tools\logitech_cleanup_log.txt
+**********************
+Windows PowerShell transcript end
+End time: 20260722144652
+**********************

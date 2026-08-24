@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dgSpecHash": "xa6upqAkv8M=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\chris\\Desktop\\pc optimizer\\gsmtc_test\\gsmtc_test.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\chris\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.22621.57\\microsoft.windows.sdk.net.ref.10.0.22621.57.nupkg.sha512"
+  ],
+  "logs": []
+}

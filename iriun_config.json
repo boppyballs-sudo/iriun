@@ -1,0 +1,21 @@
+{
+  "monitor_interval": 1,
+  "aggressive_deprio": true,
+  "game_priority": "REALTIME",
+  "excluded_from_deprio": [
+    "System",
+    "Registry",
+    "csrss.exe",
+    "lsass.exe",
+    "dwm.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "Discord.exe",
+    "DiscordCanary.exe",
+    "DiscordPTB.exe",
+    "DiscordDevelopment.exe",
+    "DiscordCore.exe"
+  ],
+  "startup_watchdog": true,
+  "obs_permanent": true
+}

@@ -1,0 +1,17 @@
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\gsmtc_test.exe
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\gsmtc_test.deps.json
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\gsmtc_test.runtimeconfig.json
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\gsmtc_test.dll
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\gsmtc_test.pdb
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\Microsoft.Windows.SDK.NET.dll
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\bin\Debug\net9.0-windows10.0.22621.0\WinRT.Runtime.dll
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.AssemblyInfoInputs.cache
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.AssemblyInfo.cs
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.csproj.CoreCompileInputs.cache
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.csproj.Up2Date
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.dll
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\refint\gsmtc_test.dll
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.pdb
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\gsmtc_test.genruntimeconfig.cache
+C:\Users\chris\Desktop\pc optimizer\gsmtc_test\obj\Debug\net9.0-windows10.0.22621.0\ref\gsmtc_test.dll
