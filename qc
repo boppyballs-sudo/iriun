@@ -1,1 +1,1 @@
-UsoSvc
+Winmgmt

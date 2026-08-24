@@ -3329,6 +3329,8 @@ def show_menu():
     fixers_applied = sum(1 for name, _, _, _ in FIXERS if is_applied("windows", name.lower().replace(" ", "_")))
     fixers_indicator = f" {Colors.BRIGHT_GREEN}[{fixers_applied}/{len(FIXERS)}]{Colors.RESET}" if fixers_applied > 0 else ""
     print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}[{idx}]{Colors.RESET} {Colors.BRIGHT_WHITE}Fixers{Colors.RESET} {Colors.DIM}(WiFi, Bluetooth, UAC, Power Plan, etc.){Colors.RESET}{fixers_indicator}")
+    idx += 1
+    print(f"  {Colors.BRIGHT_GREEN}{Colors.BOLD}[{idx}]{Colors.RESET} {Colors.BRIGHT_WHITE}Check for Updates{Colors.RESET} {Colors.DIM}(auto-updater){Colors.RESET}")
 
     print(f"\n  {Colors.BRIGHT_RED}{Colors.BOLD}[0]{Colors.RESET} {Colors.BRIGHT_WHITE}Exit{Colors.RESET}")
     print(f"\n{SEPARATOR}")
@@ -3424,6 +3426,33 @@ def main():
         first_run_scan()
         input(f"  {Colors.DIM}Press Enter to continue...{Colors.RESET}")
 
+    # Check for updates on startup
+    try:
+        from updater import check_for_update, get_current_version
+        current_ver = get_current_version()
+        update = check_for_update()
+        if update:
+            clear_screen()
+            print(BANNER)
+            print_header("UPDATE AVAILABLE")
+            print_success(f"Current version: {current_ver}")
+            print_success(f"New version: {update['version']}")
+            if update.get("notes"):
+                print_info("Release notes:")
+                for line in update["notes"].split("\n")[:5]:
+                    if line.strip():
+                        print(f"    {Colors.DIM}{line.strip()}{Colors.RESET}")
+            print()
+            choice = input(f"  {Colors.BRIGHT_GREEN}Download and install update now? (y/n): {Colors.RESET}").strip().lower()
+            if choice == 'y':
+                from updater import run_update_check
+                run_update_check(auto=False)
+            else:
+                print_info("Skipped. You can update later from the menu.")
+                time.sleep(1)
+    except Exception:
+        pass  # Silently skip if update check fails (no internet, etc.)
+
     while True:
         try:
             clear_screen()
@@ -3499,6 +3528,15 @@ def main():
                     else:
                         print_error("Invalid option!")
                         time.sleep(0.8)
+            elif choice == str(len(MODULES) + 6):
+                # Check for updates
+                clear_screen()
+                try:
+                    from updater import run_update_check
+                    run_update_check(auto=False)
+                except Exception as e:
+                    print_error(f"Update check failed: {e}")
+                input(f"\n  {Colors.DIM}Press Enter to continue...{Colors.RESET}")
             else:
                 print_error("Invalid option!")
                 time.sleep(0.8)

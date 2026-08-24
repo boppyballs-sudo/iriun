@@ -3,17 +3,12 @@
 Uses Windows Task Scheduler to run a script on boot that releases and
 renews the DHCP lease, effectively getting a new IP from your router.
 
-How it works:
-1. Creates a batch script that runs ipconfig /release + /renew
-2. Registers a Task Scheduler task to run it on startup
-3. On each restart, the script runs before login, getting a new IP
-
 Requirements:
 - DHCP must be enabled on your network adapter (most home networks use DHCP)
 - Your router must assign dynamic IPs (not static)
 - Admin privileges for Task Scheduler
 
-Note: This changes your LOCAL IP (192.168.x.x), not your public IP.
+Note: This changes your LOCAL IP (e.g. 10.0.0.x), not your public IP.
 For public IP rotation, use a VPN.
 """
 
@@ -41,61 +36,109 @@ CATEGORY = "network"
 
 
 def _get_script_dir():
-    """Get the directory for storing the rotation script."""
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _get_batch_path():
-    """Get the path to the IP rotation batch script."""
     return os.path.join(_get_script_dir(), "iriuun_ip_rotate.bat")
 
 
-def _get_adapter_name():
-    """Get the name of the active network adapter."""
+def _get_real_adapter():
+    """Get the real network adapter (not virtual/APIPA).
+
+    Uses ipconfig to find adapters with real DHCP addresses,
+    skipping 169.254.x.x (APIPA) addresses.
+    """
     try:
         result = subprocess.run(
-            ["powershell", "-Command",
-             "(Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | Select-Object -First 1).Name"],
+            ["ipconfig", "/all"],
             capture_output=True, text=True, timeout=15,
             creationflags=_CREATE_NO_WINDOW,
         )
-        adapter = result.stdout.strip().strip('"')
-        if adapter:
-            return adapter
+        lines = result.stdout.splitlines()
+
+        current_adapter = None
+        best_adapter = None
+        best_ip = None
+
+        for line in lines:
+            # Detect adapter header (ends with colon, not indented much)
+            if line and not line.startswith(" ") and ":" in line and "adapter" in line.lower():
+                current_adapter = line.split("adapter")[-1].strip().rstrip(":").strip()
+                continue
+
+            # Look for IPv4 address
+            if current_adapter and "IPv4 Address" in line and ":" in line:
+                ip = line.split(":")[-1].strip().rstrip("(Preferred)")
+                # Skip APIPA addresses (169.254.x.x)
+                if ip.startswith("169.254."):
+                    continue
+                # Skip loopback
+                if ip.startswith("127."):
+                    continue
+                # This is a real adapter with a real IP
+                best_adapter = current_adapter
+                best_ip = ip
+                break  # First real adapter is usually the primary
+
+        return best_adapter, best_ip
     except Exception:
         pass
-    return None
+    return None, None
 
 
 def _is_dhcp_enabled():
-    """Check if DHCP is enabled on the active adapter."""
+    """Check if DHCP is enabled by looking at ipconfig output."""
     try:
         result = subprocess.run(
-            ["powershell", "-Command",
-             "(Get-NetIPInterface -AddressFamily IPv4 | Where-Object {$_.Dhcp -eq 'Enabled'} | Measure-Object).Count"],
+            ["ipconfig", "/all"],
             capture_output=True, text=True, timeout=15,
             creationflags=_CREATE_NO_WINDOW,
         )
-        count = result.stdout.strip()
-        return count.isdigit() and int(count) > 0
+        # Look for "DHCP Enabled: Yes" in the output
+        in_real_adapter = False
+        for line in result.stdout.splitlines():
+            if line and not line.startswith(" ") and "adapter" in line.lower():
+                in_real_adapter = True
+            if in_real_adapter and "DHCP Enabled" in line:
+                if "Yes" in line:
+                    return True
     except Exception:
         pass
     return False
 
 
 def get_current_ip():
-    """Get the current local IP address."""
+    """Get the current local IP address (non-APIPA)."""
+    _, ip = _get_real_adapter()
+    return ip or "Unknown"
+
+
+def get_public_ip():
+    """Get the current public IP address."""
     try:
         result = subprocess.run(
             ["powershell", "-Command",
-             "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '127.*'} | Select-Object -First 1).IPAddress"],
-            capture_output=True, text=True, timeout=15,
+             "(Invoke-WebRequest -Uri 'https://api.ipify.org' -UseBasicParsing -TimeoutSec 5).Content"],
+            capture_output=True, text=True, timeout=10,
             creationflags=_CREATE_NO_WINDOW,
         )
         ip = result.stdout.strip()
-        if ip:
+        if ip and "." in ip:
+            return ip
+    except Exception:
+        pass
+    try:
+        result = subprocess.run(
+            ["powershell", "-Command",
+             "(Invoke-WebRequest -Uri 'https://ifconfig.me' -UseBasicParsing -TimeoutSec 5).Content"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        ip = result.stdout.strip()
+        if ip and "." in ip:
             return ip
     except Exception:
         pass
@@ -106,21 +149,20 @@ def show_status():
     """Show current IP rotation status."""
     print_header("ROTATING IP STATUS")
 
-    current_ip = get_current_ip()
-    print_info(f"Current local IP: {Colors.BRIGHT_WHITE}{current_ip}{Colors.RESET}")
+    local_ip = get_current_ip()
+    print_info(f"Current local IP: {Colors.BRIGHT_WHITE}{local_ip}{Colors.RESET}")
 
-    adapter = _get_adapter_name()
+    adapter, _ = _get_real_adapter()
     if adapter:
         print_info(f"Active adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
     else:
-        print_warning("No active network adapter found")
+        print_warning("No active network adapter with real IP found")
 
     dhcp = _is_dhcp_enabled()
     if dhcp:
         print_success("DHCP: Enabled (IP rotation will work)")
     else:
         print_warning("DHCP: Not detected (IP rotation may not work)")
-        print_info("Your network may use static IPs - rotation requires DHCP")
 
     # Check if task exists
     try:
@@ -130,82 +172,52 @@ def show_status():
             creationflags=_CREATE_NO_WINDOW,
         )
         if result.returncode == 0:
-            print_success(f"Rotation task: Active (runs on every restart)")
+            print_success("Rotation task: Active (runs on every restart)")
         else:
             print_info("Rotation task: Not installed")
     except Exception:
         print_info("Rotation task: Unknown")
-
-    # Check if batch script exists
-    batch_path = _get_batch_path()
-    if os.path.exists(batch_path):
-        print_success(f"Rotation script: {batch_path}")
-    else:
-        print_info("Rotation script: Not created yet")
 
 
 def enable_rotation():
     """Enable IP rotation on restart."""
     print_header("ENABLE IP ROTATION")
 
-    # Check DHCP
+    adapter, current_ip = _get_real_adapter()
+    if not adapter:
+        print_error("No active network adapter found!")
+        print_info("Make sure you're connected to a network.")
+        return
+
     if not _is_dhcp_enabled():
-        print_warning("DHCP not detected on any adapter!")
-        print_info("IP rotation requires DHCP (dynamic IP assignment).")
-        print_info("If your router uses static IPs, this won't work.")
+        print_warning("DHCP not detected!")
+        print_info("IP rotation requires DHCP (dynamic IP from your router).")
         confirm = input(f"\n  {Colors.BRIGHT_YELLOW}Continue anyway? (y/n): {Colors.RESET}").strip().lower()
         if confirm != 'y':
             print_info("Cancelled.")
             return
 
-    # Get current IP
-    current_ip = get_current_ip()
+    print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
     print_info(f"Current IP: {Colors.BRIGHT_WHITE}{current_ip}{Colors.RESET}")
     print()
 
-    # Create the batch script
+    # Create the batch script targeting the specific adapter
     batch_path = _get_batch_path()
-    adapter = _get_adapter_name()
-
-    if adapter:
-        # Target specific adapter
-        batch_content = f"""@echo off
+    batch_content = f"""@echo off
 :: Iriun IP Rotator - Changes IP on each restart
-:: Generated by Iriun PC Optimizer
 :: Adapter: {adapter}
 
 :: Wait for network to initialize
-timeout /t 5 /nobreak >nul
+timeout /t 8 /nobreak >nul
 
-:: Release current IP
+:: Release current IP on the specific adapter
 ipconfig /release "{adapter}" >nul 2>&1
 
 :: Wait a moment
-timeout /t 2 /nobreak >nul
+timeout /t 3 /nobreak >nul
 
 :: Renew IP (gets a new one from DHCP)
 ipconfig /renew "{adapter}" >nul 2>&1
-
-:: Flush DNS for clean start
-ipconfig /flushdns >nul 2>&1
-"""
-    else:
-        # Release/renew all adapters
-        batch_content = """@echo off
-:: Iriun IP Rotator - Changes IP on each restart
-:: Generated by Iriun PC Optimizer
-
-:: Wait for network to initialize
-timeout /t 5 /nobreak >nul
-
-:: Release all IPs
-ipconfig /release >nul 2>&1
-
-:: Wait a moment
-timeout /t 2 /nobreak >nul
-
-:: Renew all IPs
-ipconfig /renew >nul 2>&1
 
 :: Flush DNS for clean start
 ipconfig /flushdns >nul 2>&1
@@ -220,13 +232,11 @@ ipconfig /flushdns >nul 2>&1
         return
 
     # Register Task Scheduler task
-    # Delete existing task if present
     subprocess.run(
         ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
         capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
     )
 
-    # Create new task - runs at startup with admin privileges
     result = subprocess.run(
         [
             "schtasks", "/Create",
@@ -244,11 +254,12 @@ ipconfig /flushdns >nul 2>&1
         print_success("Rotation task registered in Task Scheduler")
         print()
         print_info("IP rotation is now ENABLED")
-        print_info("On each restart, your IP will be released and renewed")
+        print_info(f"Target adapter: {adapter}")
         print_info(f"Current IP: {current_ip}")
-        print_info("After restart, you'll get a different IP from your router")
+        print_info("On each restart, your IP will be released and renewed")
         print()
-        print_warning("Note: This changes your LOCAL IP (192.168.x.x)")
+        print_warning("Note: This changes your LOCAL IP (e.g. 10.0.0.x)")
+        print_warning("Your router assigns the new IP - it may give the same one")
         print_warning("For public IP changes, use a VPN")
         journal.record_change(CATEGORY, "generic", "ip_rotation", "IP Rotation",
                               {"enabled": False}, {"enabled": True})
@@ -261,7 +272,6 @@ def disable_rotation():
     """Disable IP rotation."""
     print_header("DISABLE IP ROTATION")
 
-    # Delete the task
     result = subprocess.run(
         ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
         capture_output=True, text=True, timeout=10,
@@ -273,7 +283,6 @@ def disable_rotation():
     else:
         print_info("No rotation task found (already disabled)")
 
-    # Remove the batch script
     batch_path = _get_batch_path()
     if os.path.exists(batch_path):
         try:
@@ -283,44 +292,36 @@ def disable_rotation():
             print_warning(f"Could not remove script: {e}")
 
     print_success("IP rotation disabled")
-    journal.record_change(CATEGORY, "generic", "ip_rotation", "IP Rotation",
-                          {"enabled": True}, {"enabled": False})
 
 
 def rotate_now():
     """Manually rotate IP right now."""
     print_header("ROTATE IP NOW")
 
-    old_ip = get_current_ip()
+    adapter, old_ip = _get_real_adapter()
+    if not adapter:
+        print_error("No active network adapter found!")
+        return
+
+    print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
     print_info(f"Current IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print()
 
-    adapter = _get_adapter_name()
+    # Release
     print_status("Releasing IP...")
+    subprocess.run(
+        ["ipconfig", "/release", adapter],
+        capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
+    )
 
-    if adapter:
-        subprocess.run(
-            ["ipconfig", "/release", adapter],
-            capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
-        )
-    else:
-        subprocess.run(
-            ["ipconfig", "/release"],
-            capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
-        )
+    time.sleep(3)
 
-    time.sleep(2)
-
-    print_status("Renewing IP...")
-    if adapter:
-        subprocess.run(
-            ["ipconfig", "/renew", adapter],
-            capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
-        )
-    else:
-        subprocess.run(
-            ["ipconfig", "/renew"],
-            capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
-        )
+    # Renew
+    print_status("Renewing IP (requesting new address from router)...")
+    subprocess.run(
+        ["ipconfig", "/renew", adapter],
+        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
+    )
 
     # Flush DNS
     subprocess.run(
@@ -328,7 +329,9 @@ def rotate_now():
         capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
     )
 
-    new_ip = get_current_ip()
+    time.sleep(2)
+
+    _, new_ip = _get_real_adapter()
     print()
     print_info(f"Old IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
     print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
@@ -336,8 +339,14 @@ def rotate_now():
     if old_ip != new_ip:
         print_success("IP changed successfully!")
     else:
-        print_warning("IP didn't change - your router may have reassigned the same IP")
-        print_info("Try again in a few seconds, or restart your router")
+        print_warning("IP didn't change")
+        print_info("Your router's DHCP lease may still be active.")
+        print_info("To force a new IP:")
+        print_info("  1. Log into your router (usually 192.168.1.1 or 10.0.0.1)")
+        print_info("  2. Find DHCP settings")
+        print_info("  3. Reduce the lease time to 1 minute")
+        print_info("  4. Or: release IP -> restart router -> renew IP")
+        print_info("  5. Or: set a static IP different from current one")
 
 
 def run():

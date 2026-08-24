@@ -203,22 +203,36 @@ def restore_mac(adapter):
 
 
 def _restart_adapter(adapter_name):
-    """Restart a network adapter to apply MAC change."""
+    """Restart a network adapter to apply MAC change.
+
+    Uses netsh interface commands which work even when Get-NetAdapter is broken.
+    """
     try:
-        # Disable
-        subprocess.run(
-            ["powershell", "-Command",
-             f'Get-NetAdapter -Name "*" | Where-Object {{$_.InterfaceDescription -like "*{adapter_name}*"}} | Disable-NetAdapter -Confirm:$false'],
-            capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
+        # Find the interface name from ipconfig
+        result = subprocess.run(
+            ["ipconfig"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
         )
-        time.sleep(1)
-        # Enable
-        subprocess.run(
-            ["powershell", "-Command",
-             f'Get-NetAdapter -Name "*" | Where-Object {{$_.InterfaceDescription -like "*{adapter_name}*"}} | Enable-NetAdapter -Confirm:$false'],
-            capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
-        )
-        time.sleep(2)
+        interface_name = None
+        for line in result.stdout.splitlines():
+            if "adapter" in line.lower() and ":" in line:
+                name = line.split("adapter")[-1].strip().rstrip(":").strip()
+                if adapter_name.lower() in name.lower() or "ethernet" in name.lower():
+                    interface_name = name
+                    break
+
+        if interface_name:
+            subprocess.run(
+                ["netsh", "interface", "set", "interface", interface_name, "disabled"],
+                capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+            )
+            time.sleep(1)
+            subprocess.run(
+                ["netsh", "interface", "set", "interface", interface_name, "enabled"],
+                capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+            )
+            time.sleep(2)
     except Exception:
         pass
 
