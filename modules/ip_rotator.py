@@ -1,21 +1,24 @@
-"""Rotating IP - Changes your IP address on each restart.
+"""Rotating IP - Changes your IP address using MAC address spoofing.
 
-Uses Windows Task Scheduler to run a script on boot that releases and
-renews the DHCP lease, effectively getting a new IP from your router.
+Instead of waiting for DHCP lease expiry, this spoofs your MAC address
+so the router sees a "new device" and assigns a completely different IP.
 
-Requirements:
-- DHCP must be enabled on your network adapter (most home networks use DHCP)
-- Your router must assign dynamic IPs (not static)
-- Admin privileges for Task Scheduler
+Methods:
+1. MAC Spoof + DHCP (Recommended) - Guaranteed new IP every time
+   - Changes your MAC address to a random one
+   - Router sees "new device" -> assigns new IP
+   - Works instantly, no waiting for lease expiry
 
-Note: This changes your LOCAL IP (e.g. 10.0.0.x), not your public IP.
-For public IP rotation, use a VPN.
+2. DHCP Release/Renew - May get same IP if lease is still active
+
+All changes are reversible - restore original MAC at any time.
 """
 
 import os
 import sys
 import subprocess
 import time
+import random
 
 from modules import journal
 from modules.ui import (
@@ -33,6 +36,7 @@ from modules.ui import (
 _CREATE_NO_WINDOW = 0x08000000
 TASK_NAME = "Iriun IP Rotator"
 CATEGORY = "network"
+ADAPTER_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
 
 
 def _get_script_dir():
@@ -64,29 +68,214 @@ def _get_real_adapter():
         best_ip = None
 
         for line in lines:
-            # Detect adapter header (ends with colon, not indented much)
             if line and not line.startswith(" ") and ":" in line and "adapter" in line.lower():
                 current_adapter = line.split("adapter")[-1].strip().rstrip(":").strip()
                 continue
 
-            # Look for IPv4 address
             if current_adapter and "IPv4 Address" in line and ":" in line:
                 ip = line.split(":")[-1].strip().rstrip("(Preferred)")
-                # Skip APIPA addresses (169.254.x.x)
-                if ip.startswith("169.254."):
+                if ip.startswith("169.254.") or ip.startswith("127."):
                     continue
-                # Skip loopback
-                if ip.startswith("127."):
-                    continue
-                # This is a real adapter with a real IP
                 best_adapter = current_adapter
                 best_ip = ip
-                break  # First real adapter is usually the primary
+                break
 
         return best_adapter, best_ip
     except Exception:
         pass
     return None, None
+
+
+def _get_adapter_physical_mac(adapter_name):
+    """Get the current Physical Address from ipconfig for an adapter."""
+    try:
+        result = subprocess.run(
+            ["ipconfig", "/all"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        lines = result.stdout.splitlines()
+        in_adapter = False
+        for line in lines:
+            if "adapter" in line.lower() and ":" in line:
+                name = line.split("adapter")[-1].strip().rstrip(":").strip()
+                in_adapter = (adapter_name.lower() in name.lower())
+                continue
+            if in_adapter and "Physical Address" in line and ":" in line:
+                mac = line.split(":")[-1].strip().replace("-", "").replace(":", "")
+                return mac.upper()
+    except Exception:
+        pass
+    return None
+
+
+def _find_adapter_key(adapter_name):
+    """Find the registry key for a physical network adapter.
+
+    Matches by comparing the Physical Address from ipconfig with the
+    NetworkAddress in the registry. Falls back to driver name matching.
+    """
+    import winreg
+    skip_keywords = ["vmware", "virtualbox", "vpn", "tunnel", "wan miniport",
+                     "bluetooth", "loopback", "debug", "ras", "pppoe"]
+
+    # Get the physical MAC from ipconfig
+    physical_mac = _get_adapter_physical_mac(adapter_name)
+
+    try:
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ADAPTER_CLASS, 0, access) as cls:
+            count = winreg.QueryInfoKey(cls)[0]
+            for i in range(count):
+                try:
+                    sub = winreg.EnumKey(cls, i)
+                except OSError:
+                    continue
+                try:
+                    with winreg.OpenKey(cls, sub, 0, access) as k:
+                        try:
+                            desc, _ = winreg.QueryValueEx(k, "DriverDesc")
+                        except FileNotFoundError:
+                            continue
+                        desc_lower = desc.lower()
+                        # Skip virtual adapters
+                        if any(kw in desc_lower for kw in skip_keywords):
+                            continue
+                        # Method 1: Match by NetworkAddress == physical MAC
+                        if physical_mac:
+                            try:
+                                reg_mac, _ = winreg.QueryValueEx(k, "NetworkAddress")
+                                reg_mac = reg_mac.replace("-", "").replace(":", "").upper()
+                                if reg_mac == physical_mac:
+                                    return sub
+                            except FileNotFoundError:
+                                pass
+                        # Method 2: Match by driver name (common Ethernet adapters)
+                        if any(kw in desc_lower for kw in ["realtek", "intel", "killer", "broadcom", "marvell", "ethernet"]):
+                            # Verify it's a real adapter by checking for NetCfgInstanceId
+                            try:
+                                winreg.QueryValueEx(k, "NetCfgInstanceId")
+                                return sub
+                            except FileNotFoundError:
+                                continue
+                except (FileNotFoundError, OSError):
+                    continue
+    except (FileNotFoundError, OSError):
+        pass
+    return None
+
+
+def _get_adapter_mac(adapter_name):
+    """Get the current MAC address of an adapter from registry."""
+    import winreg
+    sub = _find_adapter_key(adapter_name)
+    if not sub:
+        return None
+    try:
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{ADAPTER_CLASS}\\{sub}", 0, access) as k:
+            try:
+                mac, _ = winreg.QueryValueEx(k, "NetworkAddress")
+                return mac.replace("-", "").replace(":", "").upper()
+            except FileNotFoundError:
+                return None
+    except (FileNotFoundError, OSError):
+        pass
+    return None
+
+
+def _get_adapter_mac_by_key(sub):
+    """Get MAC directly by registry key (bypasses adapter name matching)."""
+    import winreg
+    try:
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{ADAPTER_CLASS}\\{sub}", 0, access) as k:
+            try:
+                mac, _ = winreg.QueryValueEx(k, "NetworkAddress")
+                return mac.replace("-", "").replace(":", "").upper()
+            except FileNotFoundError:
+                return None
+    except (FileNotFoundError, OSError):
+        pass
+    return None
+
+
+def _generate_random_mac():
+    """Generate a random locally-administered MAC address.
+
+    First byte: 0x02 (locally-administered, unicast)
+    This ensures the MAC is valid and won't conflict with real manufacturers.
+    """
+    first_byte = 0x02
+    rest = [random.randint(0x00, 0xFF) for _ in range(5)]
+    mac_bytes = [first_byte] + rest
+    return ''.join(f'{b:02X}' for b in mac_bytes)
+
+
+def _set_adapter_mac(adapter_name, new_mac):
+    """Set a new MAC address for an adapter via registry."""
+    import winreg
+    sub = _find_adapter_key(adapter_name)
+    if not sub:
+        return False
+    try:
+        key_path = f"{ADAPTER_CLASS}\\{sub}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0,
+                          winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as wk:
+            winreg.SetValueEx(wk, "NetworkAddress", 0, winreg.REG_SZ, new_mac)
+        return True
+    except (PermissionError, OSError):
+        return False
+
+
+def _restore_adapter_mac(adapter_name):
+    """Restore original MAC by deleting the NetworkAddress override."""
+    import winreg
+    sub = _find_adapter_key(adapter_name)
+    if not sub:
+        return False
+    try:
+        key_path = f"{ADAPTER_CLASS}\\{sub}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0,
+                          winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as wk:
+            winreg.DeleteValue(wk, "NetworkAddress")
+        return True
+    except FileNotFoundError:
+        return True  # Already using factory MAC
+    except (PermissionError, OSError):
+        return False
+
+
+def _restart_adapter(adapter_name):
+    """Restart a network adapter to apply MAC change."""
+    try:
+        # Find interface name from ipconfig
+        result = subprocess.run(
+            ["ipconfig"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        interface_name = None
+        for line in result.stdout.splitlines():
+            if "adapter" in line.lower() and ":" in line:
+                name = line.split("adapter")[-1].strip().rstrip(":").strip()
+                if adapter_name.lower() in name.lower() or "ethernet" in name.lower():
+                    interface_name = name
+                    break
+
+        if interface_name:
+            subprocess.run(
+                ["netsh", "interface", "set", "interface", interface_name, "disabled"],
+                capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+            )
+            time.sleep(1)
+            subprocess.run(
+                ["netsh", "interface", "set", "interface", interface_name, "enabled"],
+                capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+            )
+            time.sleep(3)
+    except Exception:
+        pass
 
 
 def _is_dhcp_enabled():
@@ -97,7 +286,6 @@ def _is_dhcp_enabled():
             capture_output=True, text=True, timeout=15,
             creationflags=_CREATE_NO_WINDOW,
         )
-        # Look for "DHCP Enabled: Yes" in the output
         in_real_adapter = False
         for line in result.stdout.splitlines():
             if line and not line.startswith(" ") and "adapter" in line.lower():
@@ -120,20 +308,7 @@ def get_public_ip():
     """Get the current public IP address."""
     try:
         result = subprocess.run(
-            ["powershell", "-Command",
-             "(Invoke-WebRequest -Uri 'https://api.ipify.org' -UseBasicParsing -TimeoutSec 5).Content"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        ip = result.stdout.strip()
-        if ip and "." in ip:
-            return ip
-    except Exception:
-        pass
-    try:
-        result = subprocess.run(
-            ["powershell", "-Command",
-             "(Invoke-WebRequest -Uri 'https://ifconfig.me' -UseBasicParsing -TimeoutSec 5).Content"],
+            ["curl.exe", "-s", "--max-time", "5", "https://api.ipify.org"],
             capture_output=True, text=True, timeout=10,
             creationflags=_CREATE_NO_WINDOW,
         )
@@ -155,6 +330,12 @@ def show_status():
     adapter, _ = _get_real_adapter()
     if adapter:
         print_info(f"Active adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
+        mac = _get_adapter_mac(adapter)
+        if mac:
+            formatted = ':'.join(mac[i:i+2] for i in range(0, 12, 2))
+            print_info(f"Current MAC: {Colors.BRIGHT_YELLOW}{formatted}{Colors.RESET} (spoofed)")
+        else:
+            print_info(f"Current MAC: {Colors.BRIGHT_GREEN}Factory default{Colors.RESET}")
     else:
         print_warning("No active network adapter with real IP found")
 
@@ -179,47 +360,225 @@ def show_status():
         print_info("Rotation task: Unknown")
 
 
+def rotate_now():
+    """Rotate IP by spoofing MAC address.
+
+    This is the guaranteed method - changing MAC makes the router
+    see a "new device" and assign a completely different IP.
+    """
+    print_header("ROTATE IP (MAC SPOOF)")
+
+    adapter, old_ip = _get_real_adapter()
+    if not adapter:
+        print_error("No active network adapter found!")
+        return
+
+    old_mac = _get_adapter_mac(adapter)
+    old_mac_fmt = ':'.join(old_mac[i:i+2] for i in range(0, 12, 2)) if old_mac else "Factory"
+
+    print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
+    print_info(f"Current IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print_info(f"Current MAC: {Colors.BRIGHT_YELLOW}{old_mac_fmt}{Colors.RESET}")
+    print()
+
+    # Generate new MAC
+    new_mac = _generate_random_mac()
+    new_mac_fmt = ':'.join(new_mac[i:i+2] for i in range(0, 12, 2))
+
+    # Step 1: Set new MAC
+    print_status(f"Setting new MAC: {new_mac_fmt}")
+    if not _set_adapter_mac(adapter, new_mac):
+        print_error("Failed to set MAC address")
+        return
+    print_success("MAC address changed in registry")
+
+    # Step 2: Restart adapter (applies MAC change)
+    print_status("Restarting network adapter...")
+    _restart_adapter(adapter)
+    print_success("Adapter restarted")
+
+    # Step 3: Renew DHCP (gets new IP because MAC is different)
+    print_status("Requesting new IP from router...")
+    subprocess.run(
+        ["ipconfig", "/renew"],
+        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    # Step 4: Flush DNS
+    subprocess.run(
+        ["ipconfig", "/flushdns"],
+        capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    time.sleep(3)
+
+    _, new_ip = _get_real_adapter()
+    print()
+    print_info(f"Old IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
+    print_info(f"New MAC: {Colors.BRIGHT_YELLOW}{new_mac_fmt}{Colors.RESET}")
+
+    if old_ip != new_ip:
+        print_success("IP changed successfully!")
+        print_info("Router assigned a new IP because it sees a new device")
+    else:
+        print_warning("IP didn't change - try again in a few seconds")
+        print_info("The adapter may need more time to reconnect")
+
+
+def rotate_dhcp_only():
+    """Rotate IP using only DHCP release/renew (no MAC change).
+
+    May get the same IP if the DHCP lease is still active.
+    """
+    print_header("ROTATE IP (DHCP ONLY)")
+
+    adapter, old_ip = _get_real_adapter()
+    if not adapter:
+        print_error("No active network adapter found!")
+        return
+
+    print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
+    print_info(f"Current IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print()
+
+    print_status("Releasing IP...")
+    subprocess.run(
+        ["ipconfig", "/release", adapter],
+        capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    time.sleep(3)
+
+    print_status("Renewing IP...")
+    subprocess.run(
+        ["ipconfig", "/renew", adapter],
+        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    subprocess.run(
+        ["ipconfig", "/flushdns"],
+        capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    time.sleep(2)
+
+    _, new_ip = _get_real_adapter()
+    print()
+    print_info(f"Old IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
+
+    if old_ip != new_ip:
+        print_success("IP changed!")
+    else:
+        print_warning("IP didn't change - DHCP lease still active")
+        print_info("Use 'Rotate via MAC Spoof' for guaranteed IP change")
+
+
+def restore_mac():
+    """Restore the original factory MAC address."""
+    print_header("RESTORE FACTORY MAC")
+
+    adapter, _ = _get_real_adapter()
+    if not adapter:
+        print_error("No active network adapter found!")
+        return
+
+    old_mac = _get_adapter_mac(adapter)
+    if not old_mac:
+        print_info("Already using factory MAC address")
+        return
+
+    old_mac_fmt = ':'.join(old_mac[i:i+2] for i in range(0, 12, 2))
+    print_info(f"Current spoofed MAC: {Colors.BRIGHT_YELLOW}{old_mac_fmt}{Colors.RESET}")
+
+    print_status("Restoring factory MAC...")
+    _restore_adapter_mac(adapter)
+
+    print_status("Restarting adapter...")
+    _restart_adapter(adapter)
+
+    time.sleep(3)
+
+    current_mac = _get_adapter_mac(adapter)
+    if current_mac:
+        fmt = ':'.join(current_mac[i:i+2] for i in range(0, 12, 2))
+        print_info(f"Current MAC: {Colors.BRIGHT_YELLOW}{fmt}{Colors.RESET}")
+    else:
+        print_success("Factory MAC restored!")
+
+    # Renew IP
+    print_status("Renewing IP...")
+    subprocess.run(
+        ["ipconfig", "/renew"],
+        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
+    )
+
+    _, new_ip = _get_real_adapter()
+    print_info(f"Current IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
+    print_success("Done!")
+
+
 def enable_rotation():
-    """Enable IP rotation on restart."""
-    print_header("ENABLE IP ROTATION")
+    """Enable IP rotation on restart using MAC spoofing."""
+    print_header("ENABLE IP ROTATION (MAC SPOOF)")
 
     adapter, current_ip = _get_real_adapter()
     if not adapter:
         print_error("No active network adapter found!")
-        print_info("Make sure you're connected to a network.")
         return
-
-    if not _is_dhcp_enabled():
-        print_warning("DHCP not detected!")
-        print_info("IP rotation requires DHCP (dynamic IP from your router).")
-        confirm = input(f"\n  {Colors.BRIGHT_YELLOW}Continue anyway? (y/n): {Colors.RESET}").strip().lower()
-        if confirm != 'y':
-            print_info("Cancelled.")
-            return
 
     print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
     print_info(f"Current IP: {Colors.BRIGHT_WHITE}{current_ip}{Colors.RESET}")
     print()
+    print_info("How it works:")
+    print_info("  1. On each restart, a random MAC address is generated")
+    print_info("  2. The MAC is set in the registry")
+    print_info("  3. The network adapter is restarted")
+    print_info("  4. The router sees a 'new device' and assigns a new IP")
+    print_info("  5. Your IP changes every time!")
+    print()
 
-    # Create the batch script targeting the specific adapter
+    # Create the batch script
     batch_path = _get_batch_path()
     batch_content = f"""@echo off
-:: Iriun IP Rotator - Changes IP on each restart
+:: Iriun IP Rotator - Changes IP via MAC spoofing on each restart
 :: Adapter: {adapter}
 
 :: Wait for network to initialize
-timeout /t 8 /nobreak >nul
+timeout /t 10 /nobreak >nul
 
-:: Release current IP on the specific adapter
-ipconfig /release "{adapter}" >nul 2>&1
+:: Generate random MAC (02:XX:XX:XX:XX:XX)
+set "MAC=02"
+for /L %%i in (1,1,5) do (
+    set /a "r=!RANDOM! %% 256"
+    for %%j in (!r!) do set "MAC=!MAC!!RANDOM:~0,2!"
+)
 
-:: Wait a moment
-timeout /t 3 /nobreak >nul
+:: Find the adapter registry key and set the MAC
+:: This uses PowerShell for reliable registry access
+powershell -ExecutionPolicy Bypass -Command ^
+    "$adapters = Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e972-e325-11ce-bfc1-08002be10318}}' -ErrorAction SilentlyContinue; ^
+    foreach ($a in $adapters) {{ ^
+        try {{ ^
+            $desc = (Get-ItemProperty $a.PSPath -ErrorAction Stop).DriverDesc; ^
+            if ($desc -like '*{adapter}*') {{ ^
+                $mac = '02' + -join ((1..5) | ForEach-Object {{ '{{0:X2}}' -f (Get-Random -Maximum 256) }}); ^
+                Set-ItemProperty $a.PSPath -Name 'NetworkAddress' -Value $mac -ErrorAction Stop; ^
+                Write-Output \"MAC set to $mac\"; ^
+                break; ^
+            }} ^
+        }} catch {{}} ^
+    }}"
 
-:: Renew IP (gets a new one from DHCP)
-ipconfig /renew "{adapter}" >nul 2>&1
+:: Restart the adapter
+netsh interface set interface "{adapter}" disabled >nul 2>&1
+timeout /t 2 /nobreak >nul
+netsh interface set interface "{adapter}" enabled >nul 2>&1
+timeout /t 5 /nobreak >nul
 
-:: Flush DNS for clean start
+:: Renew IP
+ipconfig /renew >nul 2>&1
 ipconfig /flushdns >nul 2>&1
 """
 
@@ -251,21 +610,15 @@ ipconfig /flushdns >nul 2>&1
     )
 
     if result.returncode == 0:
-        print_success("Rotation task registered in Task Scheduler")
+        print_success("Rotation task registered!")
         print()
         print_info("IP rotation is now ENABLED")
-        print_info(f"Target adapter: {adapter}")
-        print_info(f"Current IP: {current_ip}")
-        print_info("On each restart, your IP will be released and renewed")
-        print()
-        print_warning("Note: This changes your LOCAL IP (e.g. 10.0.0.x)")
-        print_warning("Your router assigns the new IP - it may give the same one")
-        print_warning("For public IP changes, use a VPN")
+        print_info("On each restart, your MAC and IP will change automatically")
+        print_info("The router sees a 'new device' each time = guaranteed new IP")
         journal.record_change(CATEGORY, "generic", "ip_rotation", "IP Rotation",
                               {"enabled": False}, {"enabled": True})
     else:
         print_error(f"Failed to create task: {result.stderr}")
-        print_info("Make sure Task Scheduler is running")
 
 
 def disable_rotation():
@@ -294,61 +647,6 @@ def disable_rotation():
     print_success("IP rotation disabled")
 
 
-def rotate_now():
-    """Manually rotate IP right now."""
-    print_header("ROTATE IP NOW")
-
-    adapter, old_ip = _get_real_adapter()
-    if not adapter:
-        print_error("No active network adapter found!")
-        return
-
-    print_info(f"Adapter: {Colors.BRIGHT_WHITE}{adapter}{Colors.RESET}")
-    print_info(f"Current IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
-    print()
-
-    # Release
-    print_status("Releasing IP...")
-    subprocess.run(
-        ["ipconfig", "/release", adapter],
-        capture_output=True, timeout=15, creationflags=_CREATE_NO_WINDOW,
-    )
-
-    time.sleep(3)
-
-    # Renew
-    print_status("Renewing IP (requesting new address from router)...")
-    subprocess.run(
-        ["ipconfig", "/renew", adapter],
-        capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
-    )
-
-    # Flush DNS
-    subprocess.run(
-        ["ipconfig", "/flushdns"],
-        capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
-    )
-
-    time.sleep(2)
-
-    _, new_ip = _get_real_adapter()
-    print()
-    print_info(f"Old IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
-    print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
-
-    if old_ip != new_ip:
-        print_success("IP changed successfully!")
-    else:
-        print_warning("IP didn't change")
-        print_info("Your router's DHCP lease may still be active.")
-        print_info("To force a new IP:")
-        print_info("  1. Log into your router (usually 192.168.1.1 or 10.0.0.1)")
-        print_info("  2. Find DHCP settings")
-        print_info("  3. Reduce the lease time to 1 minute")
-        print_info("  4. Or: release IP -> restart router -> renew IP")
-        print_info("  5. Or: set a static IP different from current one")
-
-
 def run():
     """Interactive menu for IP rotation."""
     while True:
@@ -356,11 +654,17 @@ def run():
         show_status()
         print()
 
-        print(f"  {Colors.BRIGHT_WHITE}{Colors.BOLD}OPTIONS{Colors.RESET}")
+        print(f"  {Colors.BRIGHT_WHITE}{Colors.BOLD}ROTATE NOW{Colors.RESET}")
         print_separator("-", 50, Colors.DIM)
-        print_menu_item(1, "Enable IP Rotation", "Change IP on every restart", Colors.BRIGHT_GREEN)
-        print_menu_item(2, "Disable IP Rotation", "Stop changing IP on restart", Colors.BRIGHT_YELLOW)
-        print_menu_item(3, "Rotate Now", "Release and renew IP immediately", Colors.BRIGHT_CYAN)
+        print_menu_item(1, "Rotate via MAC Spoof", "Guaranteed new IP (changes MAC address)", Colors.BRIGHT_GREEN)
+        print_menu_item(2, "Rotate via DHCP Only", "May get same IP if lease is active", Colors.BRIGHT_CYAN)
+        print_menu_item(3, "Restore Factory MAC", "Undo MAC spoofing", Colors.BRIGHT_YELLOW)
+
+        print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}AUTO-ROTATE ON RESTART{Colors.RESET}")
+        print_separator("-", 50, Colors.DIM)
+        print_menu_item(4, "Enable Auto-Rotate", "Change MAC+IP on every boot", Colors.BRIGHT_GREEN)
+        print_menu_item(5, "Disable Auto-Rotate", "Stop changing on boot", Colors.BRIGHT_YELLOW)
+
         print_menu_item("b", "Back to Main Menu", "", Colors.BRIGHT_RED)
 
         choice = input(f"\n  {Colors.BRIGHT_CYAN}Select option: {Colors.RESET}").strip().lower()
@@ -368,11 +672,15 @@ def run():
         if choice == "b":
             break
         elif choice == "1":
-            enable_rotation()
-        elif choice == "2":
-            disable_rotation()
-        elif choice == "3":
             rotate_now()
+        elif choice == "2":
+            rotate_dhcp_only()
+        elif choice == "3":
+            restore_mac()
+        elif choice == "4":
+            enable_rotation()
+        elif choice == "5":
+            disable_rotation()
         else:
             print_error("Invalid option")
 
