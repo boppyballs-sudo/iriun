@@ -1,20 +1,18 @@
-"""Public IP Changer - Changes the IP address that browsers and games see.
+"""Public IP Changer - Changes the IP that browsers and games see.
 
-Methods:
-1. Cloudflare WARP (Recommended) - Free VPN that masks your public IP
-   - No data limits, fast, privacy-focused
-   - Changes your public IP to a Cloudflare IP
-   - One-click enable/disable
+Uses TOR (The Onion Router) to route traffic through a private,
+decentralized network. No tracking, no data collection, fully open source.
 
-2. Router Reboot via UPnP - Try to get a new IP from your ISP
-   - Only works if your ISP assigns dynamic IPs
-   - Requires UPnP enabled on router
-   - May or may not change your IP
+How it works:
+1. Downloads TOR expert bundle (just the proxy, no browser)
+2. Runs TOR as a local SOCKS5 proxy on 127.0.0.1:9050
+3. Configures Windows proxy settings to route traffic through TOR
+4. Your public IP changes to a TOR exit node IP
 
-3. DNS Flush + Connection Reset - Clears cached connections
-   - Doesn't change IP but clears tracking cookies/cache
+To revert: Disable TOR proxy and your real IP is restored.
 
-All changes are reversible.
+Note: TOR adds latency (not ideal for gaming). Best for browsing privacy.
+For gaming, use the MAC Changer + Local IP Rotator instead.
 """
 
 import os
@@ -22,6 +20,8 @@ import sys
 import subprocess
 import time
 import urllib.request
+import zipfile
+import shutil
 
 from modules import journal
 from modules.ui import (
@@ -39,167 +39,160 @@ from modules.ui import (
 _CREATE_NO_WINDOW = 0x08000000
 CATEGORY = "network"
 
-# Cloudflare WARP download URL
-WARP_DOWNLOAD_URL = "https://1111-releases.cloudflareclient.com/releases/latest/download/Cloudflare_WARP_Release-x64.msi"
-WARP_CLI_PATH = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
-WARP_SERVICE = "CloudflareWARP"
+
+def _setup_tor_proxy():
+    """Configure socket to route through TOR SOCKS proxy."""
+    import socks as socks_mod
+    import socket
+    socks_mod.set_default_proxy(socks_mod.SOCKS5, "127.0.0.1", TOR_SOCKS_PORT)
+    socket.socket = socks_mod.socksocket
+
+
+def _clear_tor_proxy():
+    """Remove TOR proxy configuration from socket."""
+    import socks as socks_mod
+    import socket
+    socks_mod.set_default_proxy(None)
+    socket.socket = socket._orig_socket if hasattr(socket, '_orig_socket') else __import__('socket').socket
+
+# TOR expert bundle URL (just the proxy, no browser)
+TOR_BUNDLE_URL = "https://www.torproject.org/dist/torbrowser/15.0.20/tor-expert-bundle-windows-x86_64-15.0.20.tar.gz"
+TOR_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "IriunTor")
+TOR_EXE = os.path.join(TOR_DIR, "tor", "tor.exe")
+TOR_DATA_DIR = os.path.join(TOR_DIR, "data")
+TOR_SOCKS_PORT = 9050
+TOR_CONTROL_PORT = 9051
+
+# Registry paths for proxy settings
+PROXY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 
 def get_public_ip():
-    """Get the current public IP address."""
+    """Get the current public IP address.
+
+    If TOR proxy is enabled, routes through TOR to get the TOR exit IP.
+    Otherwise gets the direct IP.
+    """
+    # Check if TOR proxy is active
+    tor_active = is_proxy_enabled() and is_tor_running()
+
+    if tor_active:
+        _setup_tor_proxy()
+
     services = [
         "https://api.ipify.org",
         "https://ifconfig.me/ip",
         "https://icanhazip.com",
-        "https://checkip.amazonaws.com",
     ]
+    ip = "Unknown"
     for url in services:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "IRIUN"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                ip = resp.read().decode().strip()
-                if ip and "." in ip and len(ip) < 20:
-                    return ip
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                result = resp.read().decode().strip()
+                if result and "." in result and len(result) < 20:
+                    ip = result
+                    break
         except Exception:
             continue
+
+    if tor_active:
+        _clear_tor_proxy()
+
+    return ip
+
+
+def get_tor_ip():
+    """Get IP as seen through TOR proxy."""
+    import socks
+    import socket
+
+    # Temporarily route through TOR
+    old_socket = socket.socket
+    try:
+        socks.set_default_proxy(socks.SOCKS5, "127.0.0.1", TOR_SOCKS_PORT)
+        socket.socket = socks.socksocket
+
+        services = [
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+        ]
+        for url in services:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "IRIUN"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    ip = resp.read().decode().strip()
+                    if ip and "." in ip:
+                        return ip
+            except Exception:
+                continue
+    finally:
+        socket.socket = old_socket
+        socks.set_default_proxy(None)
+
     return "Unknown"
 
 
-def is_warp_installed():
-    """Check if Cloudflare WARP is installed."""
-    return os.path.exists(WARP_CLI_PATH)
+def is_tor_installed():
+    """Check if TOR is installed."""
+    return os.path.exists(TOR_EXE)
 
 
-def get_warp_status():
-    """Get WARP connection status."""
-    if not is_warp_installed():
-        return "not_installed"
+def is_tor_running():
+    """Check if TOR process is running."""
     try:
-        result = subprocess.run(
-            [WARP_CLI_PATH, "status"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        # Check both stdout and stderr since warp-cli may output to either
-        output = (result.stdout + " " + result.stderr).strip().lower()
-        if "connected" in output or "warp enabled" in output:
-            return "connected"
-        elif "disconnected" in output or "warp disabled" in output:
-            return "disconnected"
-        elif "connecting" in output:
-            return "connecting"
-        elif "unable to connect" in output or "daemon" in output:
-            return "daemon_not_running"
-        elif "registrationmissing" in output or "not registered" in output:
-            return "not_registered"
-        return output if output else "unknown"
+        import psutil
+        for proc in psutil.process_iter(['name']):
+            if proc.info['name'] and 'tor.exe' in proc.info['name'].lower():
+                return True
     except Exception:
-        return "unknown"
+        pass
+    return False
 
 
-def _fix_warp_service_chain():
-    """Fix the WARP service dependency chain that aggressive optimizers may have broken.
-
-    WARP depends on: CloudflareWARP -> wlansvc -> wcmsvc -> WinHttpAutoProxySvc
-    If any link is disabled, WARP can't start.
-    """
-    chain = [
-        ("WinHttpAutoProxySvc", "demand"),
-        ("Dnscache", "auto"),
-        ("Dhcp", "auto"),
-        ("wcmsvc", "auto"),
-        ("wlansvc", "auto"),
-        ("CloudflareWARP", "demand"),
-    ]
-    fixed = 0
-    for svc, start_type in chain:
-        try:
-            # Check if disabled
-            result = subprocess.run(
-                ["sc", "qc", svc],
-                capture_output=True, text=True, timeout=5,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            if "DISABLED" in result.stdout or "start_type" in result.stdout.lower():
-                # Enable it
-                subprocess.run(
-                    ["sc", "config", svc, f"start={start_type}"],
-                    capture_output=True, timeout=5,
-                    creationflags=_CREATE_NO_WINDOW,
-                )
-                fixed += 1
-        except Exception:
-            pass
-    return fixed
-
-
-def _start_warp_daemon():
-    """Start the WARP daemon service, fixing dependencies if needed."""
-    # First try to fix the service chain
-    _fix_warp_service_chain()
-
-    # Start services in dependency order
-    services_to_start = [
-        "WinHttpAutoProxySvc",
-        "Dnscache",
-        "Dhcp",
-        "wcmsvc",
-        "wlansvc",
-        "CloudflareWARP",
-    ]
-    for svc in services_to_start:
-        try:
-            subprocess.run(
-                ["net", "start", svc],
-                capture_output=True, timeout=15,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            time.sleep(1)
-        except Exception:
-            pass
-    time.sleep(3)
-
-
-def _register_warp():
-    """Register WARP (creates a free account)."""
+def is_proxy_enabled():
+    """Check if Windows proxy is set to TOR."""
     try:
-        result = subprocess.run(
-            [WARP_CLI_PATH, "registration", "new"],
-            capture_output=True, text=True, timeout=30,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        output = (result.stdout + " " + result.stderr).strip()
-        if "success" in output.lower() or result.returncode == 0:
-            return True
-        # Already registered is also OK
-        if "already" in output.lower():
-            return True
-        return False
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_KEY, 0, winreg.KEY_READ) as k:
+            try:
+                enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+                if enabled:
+                    try:
+                        server, _ = winreg.QueryValueEx(k, "ProxyServer")
+                        if "9050" in str(server):
+                            return True
+                    except FileNotFoundError:
+                        pass
+            except FileNotFoundError:
+                pass
     except Exception:
-        return False
+        pass
+    return False
 
 
-def install_warp():
-    """Download and install Cloudflare WARP."""
-    print_header("INSTALL CLOUDFLARE WARP")
-    print_info("Cloudflare WARP is a free VPN that changes your public IP.")
-    print_info("No data limits, fast servers, privacy-focused.")
+def install_tor():
+    """Download and install TOR expert bundle."""
+    print_header("INSTALL TOR")
+    print_info("TOR routes your traffic through a private, encrypted network.")
+    print_info("No tracking, no data collection, fully open source.")
     print()
 
-    if is_warp_installed():
-        print_success("Cloudflare WARP is already installed!")
+    if is_tor_installed():
+        print_success("TOR is already installed!")
         return True
 
-    print_status("Downloading Cloudflare WARP...")
-    temp_dir = os.environ.get("TEMP", "")
-    msi_path = os.path.join(temp_dir, "CloudflareWARP.msi")
+    print_status("Downloading TOR expert bundle...")
+    os.makedirs(TOR_DIR, exist_ok=True)
+
+    archive_path = os.path.join(TOR_DIR, "tor-bundle.tar.gz")
 
     try:
-        req = urllib.request.Request(WARP_DOWNLOAD_URL, headers={"User-Agent": "IRIUN"})
+        req = urllib.request.Request(TOR_BUNDLE_URL, headers={"User-Agent": "IRIUN"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             total = int(resp.headers.get("Content-Length", 0))
             downloaded = 0
-            with open(msi_path, "wb") as f:
+            with open(archive_path, "wb") as f:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -208,397 +201,380 @@ def install_warp():
                     downloaded += len(chunk)
                     if total > 0:
                         pct = (downloaded / total) * 100
-                        print(f"\r  Progress: {pct:.0f}% ({downloaded // 1024}KB / {total // 1024}KB)", end="", flush=True)
+                        print(f"\r  Progress: {pct:.0f}% ({downloaded // 1024}KB)", end="", flush=True)
         print()
-        print_success(f"Downloaded: {msi_path}")
+        print_success(f"Downloaded: {archive_path}")
     except Exception as e:
         print_error(f"Download failed: {e}")
-        print_info("Download manually from: https://1.1.1.1/")
+        print_info("Download manually from: https://www.torproject.org/download/tor/")
         return False
 
-    print_status("Installing Cloudflare WARP (this may take a minute)...")
+    # Extract
+    print_status("Extracting TOR...")
     try:
-        result = subprocess.run(
-            ["msiexec", "/i", msi_path, "/quiet", "/norestart"],
-            capture_output=True, timeout=120,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if result.returncode == 0:
-            print_success("Cloudflare WARP installed!")
-        else:
-            print_warning(f"Installer returned code {result.returncode}")
-            print_info("You may need to install manually from: https://1.1.1.1/")
-            return False
+        import tarfile
+        with tarfile.open(archive_path, "r:gz") as tar:
+            tar.extractall(path=TOR_DIR)
+        print_success("Extracted!")
     except Exception as e:
-        print_error(f"Installation failed: {e}")
-        return False
+        print_error(f"Extraction failed: {e}")
+        # Try with 7zip or tar command
+        try:
+            subprocess.run(
+                ["tar", "-xzf", archive_path, "-C", TOR_DIR],
+                capture_output=True, timeout=60,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            print_success("Extracted via tar!")
+        except Exception:
+            print_error("Could not extract. Please install 7-Zip.")
+            return False
 
-    # Clean up
+    # Clean up archive
     try:
-        os.remove(msi_path)
+        os.remove(archive_path)
     except Exception:
         pass
 
-    # Wait for service to start
-    print_status("Waiting for WARP service to start...")
-    time.sleep(5)
+    # Create data directory
+    os.makedirs(TOR_DATA_DIR, exist_ok=True)
 
-    if is_warp_installed():
-        print_success("Cloudflare WARP is ready!")
+    if is_tor_installed():
+        print_success("TOR installed successfully!")
         return True
     else:
-        print_warning("WARP installed but CLI not found. Try restarting your terminal.")
+        print_error("TOR executable not found after extraction")
         return False
 
 
-def enable_warp():
-    """Enable Cloudflare WARP to change public IP."""
-    print_header("ENABLE CLOUDFLARE WARP")
+def start_tor():
+    """Start TOR as a background SOCKS5 proxy."""
+    if not is_tor_installed():
+        print_error("TOR is not installed. Run Install TOR first.")
+        return False
+
+    if is_tor_running():
+        print_success("TOR is already running!")
+        return True
+
+    print_status("Starting TOR proxy...")
+
+    # Create a minimal torrc config
+    torrc_path = os.path.join(TOR_DIR, "torrc")
+    torrc_content = f"""# Iriun TOR Configuration
+SocksPort {TOR_SOCKS_PORT}
+ControlPort {TOR_CONTROL_PORT}
+DataDirectory {TOR_DATA_DIR}
+Log notice stderr
+ExitPolicy reject *:*
+"""
+    with open(torrc_path, 'w') as f:
+        f.write(torrc_content)
+
+    # Start TOR process
+    try:
+        subprocess.Popen(
+            [TOR_EXE, "-f", torrc_path],
+            cwd=TOR_DIR,
+            creationflags=_CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        print_status("Waiting for TOR to connect to the network...")
+        time.sleep(15)
+
+        if is_tor_running():
+            print_success("TOR is running!")
+            return True
+        else:
+            print_error("TOR failed to start")
+            return False
+    except Exception as e:
+        print_error(f"Failed to start TOR: {e}")
+        return False
+
+
+def stop_tor():
+    """Stop the TOR process."""
+    if not is_tor_running():
+        print_info("TOR is not running.")
+        return
+
+    print_status("Stopping TOR...")
+    try:
+        import psutil
+        for proc in psutil.process_iter(['pid', 'name']):
+            if proc.info['name'] and 'tor.exe' in proc.info['name'].lower():
+                psutil.Process(proc.info['pid']).terminate()
+        time.sleep(2)
+        print_success("TOR stopped!")
+    except Exception:
+        # Fallback: taskkill
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "tor.exe"],
+            capture_output=True, timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        print_success("TOR stopped!")
+
+
+def enable_proxy():
+    """Enable Windows proxy to route through TOR."""
+    import winreg
+
+    print_status("Configuring Windows proxy settings...")
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            # Set proxy server
+            winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, f"socks=127.0.0.1:{TOR_SOCKS_PORT}")
+            # Enable proxy
+            winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+            # Set proxy override (local addresses bypass proxy)
+            winreg.SetValueEx(k, "ProxyOverride", 0, winreg.REG_SZ,
+                            "<local>;localhost;127.*;10.*;192.168.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*")
+
+        print_success("Proxy configured!")
+        return True
+    except Exception as e:
+        print_error(f"Failed to configure proxy: {e}")
+        return False
+
+
+def disable_proxy():
+    """Disable Windows proxy (restore direct connection)."""
+    import winreg
+
+    print_status("Disabling Windows proxy...")
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+        print_success("Proxy disabled!")
+        return True
+    except Exception as e:
+        print_error(f"Failed to disable proxy: {e}")
+        return False
+
+
+def enable_tor_ip():
+    """Full flow: Install TOR, start it, enable proxy."""
+    print_header("ENABLE TOR IP CHANGE")
 
     old_ip = get_public_ip()
     print_info(f"Current public IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
     print()
 
-    if not is_warp_installed():
-        print_warning("Cloudflare WARP is not installed.")
-        confirm = input(f"  {Colors.BRIGHT_YELLOW}Install it now? (y/n): {Colors.RESET}").strip().lower()
-        if confirm != 'y':
-            print_info("Cancelled.")
-            return False
-        if not install_warp():
+    # Install if needed
+    if not is_tor_installed():
+        if not install_tor():
             return False
 
-    # Check current status
-    status = get_warp_status()
-
-    if status == "connected":
-        print_success("WARP is already connected!")
-        new_ip = get_public_ip()
-        print_info(f"Your IP is already masked: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
-        return True
-
-    # Step 1: Start the daemon if not running
-    if status == "daemon_not_running":
-        print_status("Starting WARP daemon service...")
-        _start_warp_daemon()
-        time.sleep(3)
-        status = get_warp_status()
-
-    # Step 2: Register if needed
-    if status in ("not_registered", "daemon_not_running", ""):
-        print_status("Registering WARP (creating free account)...")
-        if _register_warp():
-            print_success("WARP registered!")
-        else:
-            print_warning("Registration may have failed - trying to connect anyway")
-        time.sleep(2)
-
-    # Step 3: Connect
-    print_status("Connecting to Cloudflare WARP...")
-    try:
-        result = subprocess.run(
-            [WARP_CLI_PATH, "connect"],
-            capture_output=True, text=True, timeout=30,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        output = (result.stdout + " " + result.stderr).strip()
-        if result.returncode == 0 or "success" in output.lower():
-            print_success("WARP connected!")
-        elif "unable to connect" in output.lower() or "daemon" in output.lower():
-            # Daemon still not running - try launching GUI app
-            print_warning("CLI can't connect to daemon")
-            print_status("Trying to launch WARP GUI app instead...")
-            warp_gui = r"C:\Program Files\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe"
-            if os.path.exists(warp_gui):
-                subprocess.Popen(
-                    [warp_gui],
-                    creationflags=_CREATE_NO_WINDOW,
-                )
-                print_success("WARP GUI launched!")
-                print_info("Click the WARP icon in your system tray to connect")
-                print_info("Then click 'Connect' to change your IP")
-                input(f"\n  {Colors.DIM}Press Enter after connecting in WARP GUI...{Colors.RESET}")
-            else:
-                print_error("WARP GUI not found")
-                print_info("Try running Iriun as Administrator to fix service dependencies")
-                return False
-        else:
-            print_info(f"WARP response: {output}")
-    except Exception as e:
-        print_error(f"Failed to connect: {e}")
+    # Start TOR
+    if not start_tor():
         return False
 
-    # Step 4: Wait and verify
-    print_status("Waiting for connection to stabilize...")
-    time.sleep(8)
+    # Enable proxy
+    if not enable_proxy():
+        return False
 
-    # Check new IP
+    # Wait and check new IP
+    print_status("Waiting for TOR connection to stabilize...")
+    time.sleep(10)
+
     new_ip = get_public_ip()
     print()
     print_info(f"Old public IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
     print_info(f"New public IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
 
     if old_ip != new_ip:
-        print_success("Public IP changed successfully!")
-        print_info("Browsers and games will now see the Cloudflare IP")
-        print_info("Your real IP is hidden from websites")
+        print_success("Public IP changed via TOR!")
+        print_info("Browsers now see a TOR exit node IP")
+        print_info("Your real IP is hidden from all websites")
     else:
-        print_warning("IP didn't change yet - may take a few more seconds")
-        print_info("Try checking in a browser: search 'what is my ip'")
+        print_warning("IP may take a moment to change")
+        print_info("Open a browser and search 'what is my ip' to verify")
 
-    journal.record_change(CATEGORY, "generic", "warp_enabled", "Cloudflare WARP",
+    print()
+    print_warning("Note: TOR adds latency (not recommended for gaming)")
+    print_info("For gaming, use MAC Changer + Local IP Rotator instead")
+
+    journal.record_change(CATEGORY, "generic", "tor_enabled", "TOR IP Change",
                           {"enabled": False, "ip": old_ip},
                           {"enabled": True, "ip": new_ip})
     return True
 
 
-def disable_warp():
-    """Disable Cloudflare WARP to restore original IP."""
-    print_header("DISABLE CLOUDFLARE WARP")
+def disable_tor_ip():
+    """Full revert: Disable proxy, stop TOR."""
+    print_header("DISABLE TOR IP CHANGE")
 
-    if not is_warp_installed():
-        print_info("Cloudflare WARP is not installed.")
-        return
-
-    status = get_warp_status()
-    if status == "disconnected":
-        print_info("WARP is already disconnected.")
-        return
-
-    print_status("Disconnecting WARP...")
-    try:
-        result = subprocess.run(
-            [WARP_CLI_PATH, "disconnect"],
-            capture_output=True, text=True, timeout=15,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if result.returncode == 0:
-            print_success("WARP disconnected!")
-        else:
-            print_warning(f"Disconnect returned: {result.stdout.strip()}")
-    except Exception as e:
-        print_error(f"Failed to disconnect: {e}")
-        return
+    disable_proxy()
+    stop_tor()
 
     time.sleep(3)
     new_ip = get_public_ip()
-    print_info(f"Your public IP is now: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
-    print_info("This is your real IP from your ISP")
+    print_info(f"Your real public IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
+    print_success("TOR IP change disabled - you're back to your real IP")
 
-    journal.record_change(CATEGORY, "generic", "warp_enabled", "Cloudflare WARP",
+    journal.record_change(CATEGORY, "generic", "tor_enabled", "TOR IP Change",
                           {"enabled": True}, {"enabled": False})
 
 
-def uninstall_warp():
-    """Uninstall Cloudflare WARP completely."""
-    print_header("UNINSTALL CLOUDFLARE WARP")
-    print_warning("This will completely remove Cloudflare WARP from your system.")
+def new_tor_circuit():
+    """Get a new TOR circuit (new IP without restarting)."""
+    print_header("NEW TOR CIRCUIT")
 
-    confirm = input(f"  {Colors.BRIGHT_YELLOW}Continue? (y/n): {Colors.RESET}").strip().lower()
-    if confirm != 'y':
-        print_info("Cancelled.")
-        return
-
-    # Disconnect first
-    try:
-        subprocess.run(
-            [WARP_CLI_PATH, "disconnect"],
-            capture_output=True, timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-    except Exception:
-        pass
-
-    # Uninstall via MSI
-    print_status("Uninstalling...")
-    try:
-        subprocess.run(
-            ["msiexec", "/x", "{B0E4A4A2-3A8D-4C5B-8FDA-7B85E1B53F6B}", "/quiet", "/norestart"],
-            capture_output=True, timeout=60,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        print_success("Cloudflare WARP uninstalled!")
-    except Exception as e:
-        print_error(f"Uninstall failed: {e}")
-        print_info("Uninstall manually: Settings > Apps > Cloudflare WARP")
-
-
-def router_reboot_upnp():
-    """Try to reboot the router via UPnP to get a new IP from ISP."""
-    print_header("ROUTER REBOOT (UPnP)")
-    print_info("This tries to reboot your router to get a new IP from your ISP.")
-    print_warning("This will temporarily disconnect your internet!")
-    print()
-
-    confirm = input(f"  {Colors.BRIGHT_YELLOW}Reboot router? (y/n): {Colors.RESET}").strip().lower()
-    if confirm != 'y':
-        print_info("Cancelled.")
+    if not is_tor_running():
+        print_error("TOR is not running. Enable TOR first.")
         return
 
     old_ip = get_public_ip()
-    print_info(f"Current public IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
+    print_info(f"Current IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
 
-    # Try to find router via default gateway
-    print_status("Finding router...")
+    # Send NEWNYM signal via control port
     try:
-        result = subprocess.run(
-            ["ipconfig"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        gateway = None
-        for line in result.stdout.splitlines():
-            if "default gateway" in line.lower() or "default gateway" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    gw = parts[-1].strip()
-                    if gw and gw != "0.0.0.0" and "." in gw:
-                        gateway = gw
-                        break
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        sock.connect(("127.0.0.1", TOR_CONTROL_PORT))
+        sock.send(b"AUTHENTICATE\r\n")
+        response = sock.recv(1024)
+        sock.send(b"SIGNAL NEWNYM\r\n")
+        response = sock.recv(1024)
+        sock.close()
+        print_success("New TOR circuit requested!")
+    except Exception:
+        # Fallback: restart TOR
+        print_status("Restarting TOR for new circuit...")
+        stop_tor()
+        time.sleep(3)
+        start_tor()
 
-        if not gateway:
-            print_error("Could not find router IP (default gateway)")
-            print_info("Your router IP is usually 192.168.1.1 or 10.0.0.1")
-            return
+    print_status("Waiting for new connection...")
+    time.sleep(10)
 
-        print_info(f"Router: {Colors.BRIGHT_WHITE}{gateway}{Colors.RESET}")
+    new_ip = get_public_ip()
+    print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
 
-        # Try UPnP reboot (works on some routers)
-        print_status("Attempting UPnP reboot...")
-        upnp_url = f"http://{gateway}:49000/ctl/IPConn"
+    if old_ip != new_ip:
+        print_success("IP changed to new TOR exit node!")
+    else:
+        print_warning("IP may not have changed yet - try again in a few seconds")
 
-        # Try common UPnP reboot endpoints
-        reboot_urls = [
-            f"http://{gateway}:49000/ctl/IPConn",
-            f"http://{gateway}:5000/ctl/IPConn",
-            f"http://{gateway}:80/upnp/control/WANIPConn1",
-        ]
 
-        rebooted = False
-        for url in reboot_urls:
-            try:
-                soap = '<?xml version="1.0"?>' \
-                       '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">' \
-                       '<s:Body><u:Reboot xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"></u:Reboot></s:Body>' \
-                       '</s:Envelope>'
-                req = urllib.request.Request(
-                    url,
-                    data=soap.encode(),
-                    headers={
-                        "Content-Type": 'text/xml; charset="utf-8"',
-                        "SOAPAction": '"urn:schemas-upnp-org:service:WANIPConnection:1#Reboot"',
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    if resp.status in (200, 500):
-                        rebooted = True
-                        break
-            except Exception:
-                continue
+def uninstall_tor():
+    """Remove TOR completely."""
+    print_header("UNINSTALL TOR")
 
-        if rebooted:
-            print_success("Router reboot command sent!")
-            print_status("Waiting for router to restart (30 seconds)...")
-            time.sleep(30)
-            print_status("Waiting for internet to reconnect (30 seconds)...")
-            time.sleep(30)
+    # Stop TOR first
+    stop_tor()
+    disable_proxy()
 
-            new_ip = get_public_ip()
-            print()
-            print_info(f"Old IP: {Colors.BRIGHT_WHITE}{old_ip}{Colors.RESET}")
-            print_info(f"New IP: {Colors.BRIGHT_WHITE}{new_ip}{Colors.RESET}")
+    # Remove files
+    if os.path.exists(TOR_DIR):
+        try:
+            shutil.rmtree(TOR_DIR, ignore_errors=True)
+            print_success("TOR files removed!")
+        except Exception as e:
+            print_warning(f"Could not remove all files: {e}")
+    else:
+        print_info("TOR directory not found")
 
-            if old_ip != new_ip:
-                print_success("Public IP changed!")
+
+def fix_network_services():
+    """Fix network services broken by aggressive optimizer.
+
+    Sets all VPN/networking services to correct start types.
+    A restart is required for changes to take effect.
+    """
+    print_header("FIX NETWORK SERVICES")
+    print_info("Repairing network services broken by aggressive optimizer...")
+    print()
+
+    services = [
+        ("WinHttpAutoProxySvc", "demand", "WinHTTP Web Proxy"),
+        ("wcmsvc", "auto", "Windows Connection Manager"),
+        ("wlansvc", "auto", "WLAN AutoConfig"),
+        ("WlanSvc", "auto", "WLAN AutoConfig (alt)"),
+        ("Wcmsvc", "auto", "Connection Manager (alt)"),
+        ("RasMan", "demand", "VPN Connection Manager"),
+        ("RasAuto", "demand", "VPN Auto Connection"),
+        ("SstpSvc", "demand", "SSTP VPN"),
+        ("IKEEXT", "demand", "IKE/IPsec VPN"),
+        ("PolicyAgent", "demand", "IPsec Policy"),
+        ("Eaphost", "demand", "VPN Authentication"),
+        ("Dnscache", "auto", "DNS Client"),
+        ("Dhcp", "auto", "DHCP Client"),
+        ("NlaSvc", "auto", "Network Location"),
+        ("Netman", "demand", "Network Connections"),
+        ("netprofm", "demand", "Network List"),
+        ("nsi", "auto", "Network Store"),
+        ("WwanSvc", "demand", "Mobile Broadband"),
+        ("BFE", "auto", "Base Filtering Engine"),
+        ("mpssvc", "auto", "Windows Firewall"),
+    ]
+
+    fixed = 0
+    for svc, start_type, desc in services:
+        try:
+            result = subprocess.run(
+                ["reg", "add", f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
+                 "/v", "Start", "/t", "REG_DWORD", "/d",
+                 str({"auto": 2, "demand": 3, "disabled": 4}[start_type]), "/f"],
+                capture_output=True, timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if result.returncode == 0:
+                fixed += 1
+                print_success(f"{desc} ({svc}) -> {start_type}")
             else:
-                print_warning("IP didn't change - your ISP may assign static IPs")
-                print_info("Try using Cloudflare WARP instead (option 1)")
-        else:
-            print_warning("UPnP reboot not supported by your router")
-            print_info("Your router may not support remote reboot via UPnP")
-            print_info("Alternative: manually restart your router (unplug for 30 seconds)")
-            print_info("Or use Cloudflare WARP (option 1) for instant IP change")
-
-    except Exception as e:
-        print_error(f"Error: {e}")
-
-
-def flush_tracking():
-    """Flush DNS, clear cookies, and reset connections to prevent tracking."""
-    print_header("FLUSH TRACKING DATA")
-    print_info("Clearing DNS cache, cookies, and connection data...")
-    print()
-
-    # Flush DNS
-    print_status("Flushing DNS cache...")
-    subprocess.run(
-        ["ipconfig", "/flushdns"],
-        capture_output=True, timeout=10,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    print_success("DNS cache flushed")
-
-    # Reset Winsock
-    print_status("Resetting Winsock catalog...")
-    subprocess.run(
-        ["netsh", "winsock", "reset"],
-        capture_output=True, timeout=10,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    print_success("Winsock reset")
-
-    # Flush ARP cache
-    print_status("Flushing ARP cache...")
-    subprocess.run(
-        ["netsh", "interface", "ip", "delete", "arpcache"],
-        capture_output=True, timeout=10,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    print_success("ARP cache flushed")
-
-    # Reset TCP/IP stack
-    print_status("Resetting TCP/IP stack...")
-    subprocess.run(
-        ["netsh", "int", "ip", "reset"],
-        capture_output=True, timeout=10,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    print_success("TCP/IP stack reset")
+                print_warning(f"{desc} ({svc}) - could not set")
+        except Exception:
+            pass
 
     print()
-    print_success("Tracking data flushed!")
-    print_warning("A restart is recommended for full effect")
-    print_info("This clears cached DNS and connection data")
-    print_info("Your public IP is NOT changed - use WARP for that")
+    print_success(f"Fixed {fixed} services")
+    print_warning("A RESTART IS REQUIRED for these changes to take effect")
+    print_info("After restart, VPN and all network features will work again")
+    print()
+    print_info("Services fixed:")
+    print_info("  - VPN (RasMan, IKEEXT, SSTP, IPsec)")
+    print_info("  - WiFi (WLAN, Connection Manager)")
+    print_info("  - Network (DNS, DHCP, Firewall)")
+    print_info("  - Proxy (WinHTTP Auto-Proxy)")
+
+    journal.record_change(CATEGORY, "generic", "network_services_fixed",
+                          "Network Services Repair", {"fixed": 0}, {"fixed": fixed})
 
 
 def show_status():
-    """Show current public IP and WARP status."""
+    """Show current TOR/proxy status."""
     print_header("PUBLIC IP STATUS")
 
     ip = get_public_ip()
     print_info(f"Public IP: {Colors.BRIGHT_WHITE}{ip}{Colors.RESET}")
-    print_info(f"This is what browsers and games see")
+    print_info("This is what browsers and games see right now")
     print()
 
-    # WARP status
-    if is_warp_installed():
-        status = get_warp_status()
-        if status == "connected":
-            print_success(f"Cloudflare WARP: {Colors.BRIGHT_GREEN}CONNECTED{Colors.RESET}")
-            print_info("Your IP is masked with a Cloudflare IP")
-        elif status == "disconnected":
-            print_info(f"Cloudflare WARP: {Colors.BRIGHT_YELLOW}INSTALLED (not connected){Colors.RESET}")
-        else:
-            print_info(f"Cloudflare WARP: {status}")
+    if is_tor_installed():
+        print_success("TOR: Installed")
     else:
-        print_info("Cloudflare WARP: Not installed")
-        print_info("Install it to change your public IP instantly")
+        print_info("TOR: Not installed")
+
+    if is_tor_running():
+        print_success("TOR Process: Running")
+    else:
+        print_info("TOR Process: Not running")
+
+    if is_proxy_enabled():
+        print_success("Proxy: Enabled (traffic routed through TOR)")
+    else:
+        print_info("Proxy: Disabled (direct connection)")
 
 
 def run():
-    """Interactive menu for public IP management."""
+    """Interactive menu."""
     while True:
         print_header("PUBLIC IP CHANGER")
         show_status()
@@ -606,18 +582,18 @@ def run():
 
         print(f"  {Colors.BRIGHT_WHITE}{Colors.BOLD}CHANGE PUBLIC IP{Colors.RESET}")
         print_separator("-", 50, Colors.DIM)
-        print_menu_item(1, "Enable WARP (Recommended)", "Free VPN - changes your public IP instantly", Colors.BRIGHT_GREEN)
-        print_menu_item(2, "Disable WARP", "Restore your real ISP IP", Colors.BRIGHT_YELLOW)
-        print_menu_item(3, "Router Reboot (UPnP)", "Try to get new IP from ISP", Colors.BRIGHT_CYAN)
+        print_menu_item(1, "Enable TOR IP Change", "Route traffic through TOR network", Colors.BRIGHT_GREEN)
+        print_menu_item(2, "Disable TOR IP Change", "Restore real IP (direct connection)", Colors.BRIGHT_YELLOW)
+        print_menu_item(3, "New TOR Circuit", "Get a different TOR exit IP", Colors.BRIGHT_CYAN)
 
-        print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}PRIVACY{Colors.RESET}")
+        print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}INSTALL / REMOVE{Colors.RESET}")
         print_separator("-", 50, Colors.DIM)
-        print_menu_item(4, "Flush Tracking Data", "Clear DNS, cookies, connection cache", Colors.BRIGHT_CYAN)
+        print_menu_item(4, "Install TOR", "Download TOR expert bundle", Colors.BRIGHT_BLUE)
+        print_menu_item(5, "Uninstall TOR", "Remove TOR completely", Colors.BRIGHT_RED)
 
-        print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}MANAGE{Colors.RESET}")
+        print(f"\n  {Colors.BRIGHT_WHITE}{Colors.BOLD}FIX NETWORK{Colors.RESET}")
         print_separator("-", 50, Colors.DIM)
-        print_menu_item(5, "Install WARP", "Download and install Cloudflare WARP", Colors.BRIGHT_BLUE)
-        print_menu_item(6, "Uninstall WARP", "Remove Cloudflare WARP completely", Colors.BRIGHT_RED)
+        print_menu_item(6, "Fix Network Services", "Repair VPN/WiFi broken by optimizer", Colors.BRIGHT_MAGENTA)
         print_menu_item("b", "Back to Main Menu", "", Colors.BRIGHT_RED)
 
         choice = input(f"\n  {Colors.BRIGHT_CYAN}Select option: {Colors.RESET}").strip().lower()
@@ -625,17 +601,17 @@ def run():
         if choice == "b":
             break
         elif choice == "1":
-            enable_warp()
+            enable_tor_ip()
         elif choice == "2":
-            disable_warp()
+            disable_tor_ip()
         elif choice == "3":
-            router_reboot_upnp()
+            new_tor_circuit()
         elif choice == "4":
-            flush_tracking()
+            install_tor()
         elif choice == "5":
-            install_warp()
+            uninstall_tor()
         elif choice == "6":
-            uninstall_warp()
+            fix_network_services()
         else:
             print_error("Invalid option")
 
