@@ -73,33 +73,46 @@ def get_public_ip():
     If TOR proxy is enabled, routes through TOR to get the TOR exit IP.
     Otherwise gets the direct IP.
     """
-    # Check if TOR proxy is active
     tor_active = is_proxy_enabled() and is_tor_running()
 
     if tor_active:
-        _setup_tor_proxy()
-
-    services = [
-        "https://api.ipify.org",
-        "https://ifconfig.me/ip",
-        "https://icanhazip.com",
-    ]
-    ip = "Unknown"
-    for url in services:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "IRIUN"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                result = resp.read().decode().strip()
-                if result and "." in result and len(result) < 20:
-                    ip = result
-                    break
-        except Exception:
-            continue
-
-    if tor_active:
-        _clear_tor_proxy()
-
-    return ip
+        # Use curl.exe for TOR (more reliable than Python socks)
+        services = [
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+            "https://icanhazip.com",
+        ]
+        for url in services:
+            try:
+                result = subprocess.run(
+                    ["curl.exe", "--socks5", "127.0.0.1:9050",
+                     "-s", "--max-time", "15", url],
+                    capture_output=True, text=True, timeout=20,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                ip = result.stdout.strip()
+                if ip and "." in ip and len(ip) < 20:
+                    return ip
+            except Exception:
+                continue
+        return "Unknown"
+    else:
+        # Direct connection - use urllib
+        services = [
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+            "https://icanhazip.com",
+        ]
+        for url in services:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "IRIUN"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    result = resp.read().decode().strip()
+                    if result and "." in result and len(result) < 20:
+                        return result
+            except Exception:
+                continue
+        return "Unknown"
 
 
 def get_tor_ip():
